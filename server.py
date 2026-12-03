@@ -3,7 +3,8 @@
 Run with:  streamlit run server.py     (Render's start command does the same)
 
 Routes added next to Streamlit:
-  GET  /healthz       database check for Render's health check and wake-up pings
+  GET  /healthz       database check for wake-up pings (Render's own 5-second checks get a quick answer instead)
+  GET  /ahead-guard.js  the load guard (ahead/load_guard.js) that every page includes, see LoadGuard
   POST /auth/session  swaps a one-time sign-in code for this tab's HttpOnly session cookie
   POST /auth/logout   ends this tab's session and deletes its cookie (other tabs keep theirs)
   GET  /calendar/<token>.ics  a patient's private medicine-reminder calendar (subscribe or download)
@@ -54,7 +55,16 @@ def _same_site(request):
     return bool(origin) and urlsplit(origin).netloc == host
 
 
+def _render_health_check(request):
+    """Render calls the health check every 5 seconds while the site is awake. Pinging the database each time
+    would keep Neon's free compute running non-stop (it only sleeps after 5 idle minutes) and use up its monthly
+    hours, so Render's own checks only confirm the server answers. Everyone else gets the full database check."""
+    return request.headers.get("user-agent", "").startswith("Render/")
+
+
 async def healthz(request):
+    if _render_health_check(request):
+        return JSONResponse({"status": "ok"})
     try:
         ok = await run_in_threadpool(db.ping)
     except Exception:
@@ -224,6 +234,73 @@ class SecurityHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
+_GUARD_JS = (Path(__file__).resolve().parent / "ahead" / "load_guard.js").read_text(encoding="utf-8")
+_GUARD_TAG = b'<script src="/ahead-guard.js"></script>'
+
+
+async def guard_js(request):
+    return Response(_GUARD_JS, media_type="text/javascript; charset=utf-8", headers={"cache-control": "no-cache"})
+
+
+def _with_guard(html):
+    """Streamlit's page with the load guard as the first script in <head>, so it runs before Streamlit's own code."""
+    if _GUARD_TAG in html:
+        return html
+    head = re.search(rb"<head[^>]*>", html, re.I)
+    return html[:head.end()] + _GUARD_TAG + html[head.end():] if head else html
+
+
+class LoadGuard:
+    """Adds the load guard (ahead/load_guard.js) to every AHEAD page.
+
+    Streamlit fetches each widget's code the first time a page needs it; if Render's free server is waking up or
+    restarting at that moment, the page shows "Failed to fetch dynamically imported module" instead of the sign-in
+    form. The guard spots that, waits for the server and reloads the page once. Page requests are answered in full
+    (not "304 Not Modified"), so browsers that cached a page from before the guard existed get the new one."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") != "GET" or _NOT_PAGES.match(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+        scope = dict(scope)
+        scope["headers"] = [(k, v) for k, v in scope.get("headers", [])
+                            if k.lower() not in (b"if-none-match", b"if-modified-since", b"range", b"if-range")]
+        start, chunks = None, []
+
+        async def send_with_guard(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                headers = {k.lower(): v for k, v in message.get("headers", [])}
+                is_page = (message.get("status") == 200 and headers.get(b"content-type", b"").startswith(b"text/html")
+                           and not headers.get(b"content-encoding"))
+                if not is_page:
+                    await send(message)
+                    return
+                start = message
+                return
+            if start is None or message["type"] != "http.response.body":
+                await send(message)
+                return
+            chunks.append(message.get("body", b""))
+            if message.get("more_body"):
+                return
+            body = _with_guard(b"".join(chunks))
+            headers = [(k, v) for k, v in start.get("headers", [])
+                       if k.lower() not in (b"content-length", b"etag", b"last-modified", b"accept-ranges")]
+            headers.append((b"content-length", str(len(body)).encode()))
+            await send({**start, "headers": headers})
+            await send({"type": "http.response.body", "body": body})
+
+        await self.app(scope, receive, send_with_guard)
+
+
+# Streamlit's files, websocket and AHEAD's own routes are never pages.
+_NOT_PAGES = re.compile(r"^/(static|_stcore|app/static|component|media|healthz|auth|calendar|tasks|ahead-guard\.js)(/|$)")
+
+
 def _warm_up():
     """Background: wait for Streamlit's runtime (so the caches are the ones pages use), then load models."""
     import time
@@ -301,9 +378,10 @@ _startup()
 app = st.App(
     "app.py",
     routes=[Route("/healthz", healthz, methods=["GET", "HEAD"]),
+            Route("/ahead-guard.js", guard_js, methods=["GET", "HEAD"]),
             Route("/auth/session", auth_session, methods=["POST"]),
             Route("/auth/logout", auth_logout, methods=["POST"]),
             Route("/calendar/{token}", calendar, methods=["GET", "HEAD"]),
             Route("/tasks/weekly", weekly_task, methods=["POST"])],
-    middleware=[Middleware(SecurityHeaders)],
+    middleware=[Middleware(SecurityHeaders), Middleware(LoadGuard)],
 )

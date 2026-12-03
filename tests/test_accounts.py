@@ -432,3 +432,48 @@ class ServerRouteTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoadGuardTests(unittest.TestCase):
+    """Pages carry the load guard that reloads them if the server was unreachable while they loaded."""
+
+    @classmethod
+    def setUpClass(cls):
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import HTMLResponse, Response
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+        import server
+
+        async def page(request):
+            return HTMLResponse("<!DOCTYPE html><html><head><meta charset='UTF-8'></head><body></body></html>",
+                                headers={"etag": '"abc"'})
+
+        async def script(request):
+            return Response("console.log(1)", media_type="text/javascript")
+
+        routes = [Route("/", page), Route("/doctor-home", page), Route("/static/js/x.js", script),
+                  Route("/ahead-guard.js", server.guard_js), Route("/healthz", server.healthz)]
+        cls.client = TestClient(Starlette(routes=routes, middleware=[Middleware(server.SecurityHeaders),
+                                                                     Middleware(server.LoadGuard)]))
+
+    def test_every_page_loads_the_guard_first(self):
+        for path in ("/", "/doctor-home"):
+            response = self.client.get(path, headers={"if-none-match": '"abc"'})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.text.split("<head>", 1)[1].startswith('<script src="/ahead-guard.js"></script>'))
+            self.assertEqual(int(response.headers["content-length"]), len(response.content))
+            self.assertNotIn("etag", response.headers)
+
+    def test_other_files_are_untouched_and_the_guard_is_allowed_by_the_csp(self):
+        self.assertEqual(self.client.get("/static/js/x.js").text, "console.log(1)")
+        guard = self.client.get("/ahead-guard.js")
+        self.assertIn("javascript", guard.headers["content-type"])
+        self.assertIn("dynamically imported module", guard.text)
+        self.assertIn("script-src 'self'", guard.headers["content-security-policy"])
+
+    def test_render_health_checks_skip_the_database(self):
+        import server
+        with mock.patch.object(server.db, "ping", side_effect=AssertionError("database touched")):
+            self.assertEqual(self.client.get("/healthz", headers={"user-agent": "Render/1.0"}).json(), {"status": "ok"})

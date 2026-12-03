@@ -328,6 +328,9 @@ The live site runs on **Render** (web service, free plan, Frankfurt) with **Neon
 5. Migrations run on every start. Before a deploy that adds a migration, create a Neon backup branch.
 
 Health check: `GET /healthz` returns `{"status": "ok", "database": "ok", "backend": "..."}` (the backend names the database type, never its credentials).
+Render's own health checks (every 5 s, user agent `Render/...`) get a quick `{"status": "ok"}` without touching the database, so Neon's free compute can still sleep while the site stays awake.
+
+Load guard: every page includes `/ahead-guard.js` (`ahead/load_guard.js`, added by `server.LoadGuard`). If the server is unreachable while a page loads (Render's free plan waking up or restarting), Streamlit shows "Failed to fetch dynamically imported module"; the guard notices, shows "Reconnecting to AHEAD…", waits for `/_stcore/health` and reloads the page (at most 3 times in 2 minutes).
 
 **Security and privacy**
 
