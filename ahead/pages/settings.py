@@ -269,7 +269,7 @@ def _preferences_tab(care_first: bool = False) -> None:
         _panel("Reminders in my calendar", "Medicine reminders in your phone or computer calendar, even when AHEAD is closed.")
         render_calendar_panel(user["id"], "settings_calendar", compact=True)
 
-    _panel("Data & privacy", "Your saved health values are stored encrypted. Notifications are deleted after 90 days, and "
+    _panel("Data & privacy", "Your screening answers, medicines and other sensitive health details are stored encrypted. Notifications are deleted after 90 days, and "
                              "an account that is switched off is erased after one year.")
     if patient:
         render_privacy_panel(user["id"])

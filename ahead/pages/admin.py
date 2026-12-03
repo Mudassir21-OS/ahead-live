@@ -168,7 +168,7 @@ def _data_protection():
             st.info(f"Encryption is on (key {fieldcrypt.current_key_id()}). {sum(waiting.values())} older values are "
                     "still being encrypted in the background; refresh in a minute.")
         else:
-            st.success(f"Encryption is on (key {fieldcrypt.current_key_id()}). Every saved health value is encrypted.")
+            st.success(f"Encryption is on (key {fieldcrypt.current_key_id()}). Sensitive health fields are encrypted when saved.")
         if len(keys) > 1 and not waiting:
             st.info("Nothing uses the older key in AHEAD_FIELD_KEY any more: you can remove it (everything after the comma).")
         st.caption("Admins never see the values themselves. Losing the key loses the encrypted data, so keep it in a "
